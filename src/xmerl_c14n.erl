@@ -87,7 +87,7 @@ clean_sort_attrs(Attrs) ->
 
 %% @doc Returns the list of namespace prefixes "needed" by an element in canonical form
 %% @private
--spec needed_ns(Elem :: #xmlElement{}, InclNs :: [string()]) -> [string()].
+-spec needed_ns(Elem :: #xmlElement{}, InclNs :: incl_ns()) -> [string()].
 needed_ns(#xmlElement{nsinfo = NsInfo, attributes = Attrs}, InclNs) ->
     NeededNs1 = case NsInfo of
         {Nas, _} -> [Nas];
@@ -102,7 +102,7 @@ needed_ns(#xmlElement{nsinfo = NsInfo, attributes = Attrs}, InclNs) ->
     lists:foldl(fun(Attr, Needed) ->
         case Attr#xmlAttribute.nsinfo of
             {"xmlns", Prefix} ->
-                case lists:member(Prefix, InclNs) and not lists:member(Prefix, Needed) of
+                case is_map_key(Prefix, InclNs) andalso not lists:member(Prefix, Needed) of
                     true -> [Prefix | Needed];
                     _ -> Needed
                 end;
@@ -145,7 +145,8 @@ xml_safe_string(Term, Quotes) ->
 %%      for a given XML "thing" (element/attribute/whatever)
 %% @private
 -type xml_thing() :: #xmlDocument{} | #xmlElement{} | #xmlAttribute{} | #xmlPI{} | #xmlText{} | #xmlComment{}.
--spec c14n(XmlThing :: xml_thing(), KnownNs :: [{string(), string()}], ActiveNS :: [string()], Comments :: boolean(), InclNs :: [string()], Acc :: [string() | number()]) -> [string() | number()].
+-type incl_ns() :: #{string() => true}.
+-spec c14n(XmlThing :: xml_thing(), KnownNs :: [{string(), string()}], ActiveNS :: [{string(), string()} | {default, term()}], Comments :: boolean(), InclNs :: incl_ns(), Acc :: [string() | number()]) -> [string() | number()].
 
 c14n(#xmlText{value = Text}, _KnownNS, _ActiveNS, _Comments, _InclNs, Acc) ->
     [xml_safe_string(Text) | Acc];
@@ -174,7 +175,7 @@ c14n(#xmlDocument{content = Kids}, KnownNS, ActiveNS, Comments, InclNs, Acc) ->
 c14n(#xmlAttribute{nsinfo = NsInfo, name = Name, value = Value}, _KnownNs, ActiveNS, _Comments, _InclNs, Acc) ->
     case NsInfo of
         {Ns, NName} ->
-            case lists:member(Ns, ActiveNS) of
+            case lists:keymember(Ns, 1, ActiveNS) of
                 true -> ["\"",xml_safe_string(Value, true),"=\"",NName,":",Ns," " | Acc];
                 _ -> error("attribute namespace is not active")
             end;
@@ -192,23 +193,33 @@ c14n(Elem = #xmlElement{}, KnownNSIn, ActiveNSIn, Comments, InclNs, Acc) ->
         [{default, P} | Rest] -> {Rest, P};
         Other -> {Other, ''}
     end,
-    % add any new namespaces this element has that we haven't seen before
+    % The element's namespace nodes are its in-scope bindings with any redeclaration applied,
+    % so they override the parent's. Keeping the parent's binding would let a prefix be
+    % rebound inside a signed element without changing its canonical form.
     KnownNS = lists:foldl(fun({Ns, Uri}, Nss) ->
-        case proplists:is_defined(Ns, Nss) of
-            true -> Nss;
-            _ -> [{Ns, atom_to_list(Uri)} | Nss]
-        end
+        lists:keystore(Ns, 1, Nss, {Ns, atom_to_list(Uri)})
     end, KnownNSIn, Namespace#xmlNamespace.nodes),
 
     % now figure out the minimum set of namespaces we need at this level
-    NeededNs = needed_ns(Elem, InclNs),
+    OwnNeededNs = needed_ns(Elem, InclNs),
+    % Exclusive C14N renders InclusiveNamespaces prefixes by the inclusive C14N rules, so a
+    % prefix in scope from an ancestor outside the signed subtree is still output here.
+    % Walk the in-scope bindings, not the untrusted PrefixList, so the cost per element does
+    % not grow with the PrefixList.
+    InheritedInclNs = [Prefix || {Prefix, _Uri} <- KnownNS,
+                                 is_map_key(Prefix, InclNs),
+                                 not lists:member(Prefix, OwnNeededNs)],
+    NeededNs = OwnNeededNs ++ InheritedInclNs,
     % and all of the attributes that aren't xmlns
     Attrs = clean_sort_attrs(Elem#xmlElement.attributes),
 
-    % we need to append any xmlns: that our parent didn't have (ie, aren't in ActiveNS) but
-    % that we need
-    NewNS = NeededNs -- ActiveNS,
-    NewActiveNS = ActiveNS ++ NewNS,
+    % ActiveNS holds the {Prefix, Uri} pairs an output ancestor rendered. Output a needed
+    % prefix unless an ancestor rendered it with the same URI.
+    NewNS = [Ns || Ns <- NeededNs,
+                   lists:keyfind(Ns, 1, ActiveNS) =/= {Ns, proplists:get_value(Ns, KnownNS, "")}],
+    NewActiveNS = lists:foldl(fun(Ns, Active) ->
+        lists:keystore(Ns, 1, Active, {Ns, proplists:get_value(Ns, KnownNS, "")})
+    end, ActiveNS, NewNS),
 
     % the opening tag
     Acc1 = case Elem#xmlElement.nsinfo of
@@ -272,7 +283,13 @@ c14n(Elem, Comments) ->
 %% modified during canonicalization.
 -spec c14n(XmlThing :: xml_thing(), Comments :: boolean(), InclusiveNs :: [string()]) -> string().
 c14n(Elem, Comments, InclusiveNs) ->
-    lists:flatten(lists:reverse(c14n(Elem, [], [], Comments, InclusiveNs, []))).
+    lists:flatten(lists:reverse(c14n(Elem, [], [], Comments, incl_ns(InclusiveNs), []))).
+
+%% The PrefixList comes from the untrusted document. A map gives constant-time membership
+%% checks and drops repeated prefixes, which would otherwise be rendered twice.
+-spec incl_ns(InclusiveNs :: [string()]) -> incl_ns().
+incl_ns(InclusiveNs) ->
+    maps:from_keys(InclusiveNs, true).
 
 
 -ifdef(TEST).
@@ -298,21 +315,21 @@ needed_ns_test() ->
     Ns = #xmlNamespace{nodes = [{"foo", 'urn:foo:'}, {"bar", 'urn:bar:'}]},
 
     E1 = esaml_util:build_nsinfo(Ns, #xmlElement{name = 'foo:Blah', attributes = [#xmlAttribute{name = 'bar:name', value="foo"}]}),
-    ["bar", "foo"] = lists:sort(needed_ns(E1, [])),
+    ["bar", "foo"] = lists:sort(needed_ns(E1, incl_ns([]))),
 
     E2 = esaml_util:build_nsinfo(Ns, #xmlElement{name = 'Blah', attributes = [#xmlAttribute{name = 'bar:name', value = "foo"}]}),
-    ["bar"] = needed_ns(E2, []),
+    ["bar"] = needed_ns(E2, incl_ns([])),
 
     E3 = esaml_util:build_nsinfo(Ns, #xmlElement{name = 'Blah', attributes = [#xmlAttribute{name = 'name', value = "foo"}], content = [#xmlElement{name = 'foo:InnerBlah'}]}),
-    [] = needed_ns(E3, []),
+    [] = needed_ns(E3, incl_ns([])),
 
     E4 = esaml_util:build_nsinfo(Ns, #xmlElement{name = 'Blah'}),
-    [] = needed_ns(E4, []),
-    [] = needed_ns(E4, ["foo"]),
+    [] = needed_ns(E4, incl_ns([])),
+    [] = needed_ns(E4, incl_ns(["foo"])),
 
     {E5, []} = xmerl_scan:string("<foo:a xmlns:foo=\"urn:foo:\" xmlns:bar=\"urn:bar:\"><foo:b bar:nothing=\"something\">foo</foo:b></foo:a>", [{namespace_conformant, true}]),
-    ["foo"] = needed_ns(E5, []),
-    ["bar", "foo"] = needed_ns(E5, ["bar"]).
+    ["foo"] = needed_ns(E5, incl_ns([])),
+    ["bar", "foo"] = needed_ns(E5, incl_ns(["bar"])).
 
 xml_safe_string_test() ->
     "foo" = xml_safe_string('foo'),
@@ -385,5 +402,32 @@ c14n_dont_dupe_ns_test() ->
   {Doc, []} = xmerl_scan:string("<foo:a xmlns:foo=\"urn:foo:\"><foo:b xmlns:bar=\"urn:bar:\" bar:nothing=\"something\">foo</foo:b></foo:a>", [{namespace_conformant, true}]),
   Target1 = "<foo:a xmlns:foo=\"urn:foo:\"><foo:b xmlns:bar=\"urn:bar:\" bar:nothing=\"something\">foo</foo:b></foo:a>",
   Target1 = c14n(Doc, false, ["foo", "bar"]).
+
+c14n_inherited_inclns_test() ->
+    {Doc, []} = xmerl_scan:string("<r:resp xmlns:r=\"urn:r:\" xmlns:xsd=\"urn:xsd:\"><a:assertion xmlns:a=\"urn:a:\"><a:value xmlns:xsi=\"urn:xsi:\" xsi:type=\"xsd:string\">v</a:value></a:assertion></r:resp>", [{namespace_conformant, true}]),
+    #xmlElement{content = [Assertion]} = Doc,
+
+    WithoutInclNs = "<a:assertion xmlns:a=\"urn:a:\"><a:value xmlns:xsi=\"urn:xsi:\" xsi:type=\"xsd:string\">v</a:value></a:assertion>",
+    WithoutInclNs = c14n(Assertion, false),
+
+    WithInclNs = "<a:assertion xmlns:a=\"urn:a:\" xmlns:xsd=\"urn:xsd:\"><a:value xmlns:xsi=\"urn:xsi:\" xsi:type=\"xsd:string\">v</a:value></a:assertion>",
+    WithInclNs = c14n(Assertion, false, ["xsd"]),
+    WithInclNs = c14n(Assertion, false, ["xsd", "xsd"]).
+
+c14n_rebound_prefix_test() ->
+    {Doc, []} = xmerl_scan:string("<a:x xmlns:a=\"urn:1\"><a:y xmlns:a=\"urn:2\"><a:z/></a:y><a:w xmlns:a=\"urn:1\"/></a:x>", [{namespace_conformant, true}]),
+    Target = "<a:x xmlns:a=\"urn:1\"><a:y xmlns:a=\"urn:2\"><a:z></a:z></a:y><a:w></a:w></a:x>",
+    Target = c14n(Doc, false).
+
+c14n_rebound_inclns_prefix_test() ->
+    {Doc, []} = xmerl_scan:string("<r:resp xmlns:r=\"urn:r:\" xmlns:xsd=\"urn:xsd:\"><a:assertion xmlns:a=\"urn:a:\"><a:value xmlns:xsd=\"urn:other:\">v</a:value></a:assertion></r:resp>", [{namespace_conformant, true}]),
+    #xmlElement{content = [Assertion]} = Doc,
+    Target = "<a:assertion xmlns:a=\"urn:a:\" xmlns:xsd=\"urn:xsd:\"><a:value xmlns:xsd=\"urn:other:\">v</a:value></a:assertion>",
+    Target = c14n(Assertion, false, ["xsd"]).
+
+c14n_inclns_not_in_scope_test() ->
+    {Doc, []} = xmerl_scan:string("<foo:a xmlns:foo=\"urn:foo:\"><foo:b>foo</foo:b></foo:a>", [{namespace_conformant, true}]),
+    Target = "<foo:a xmlns:foo=\"urn:foo:\"><foo:b>foo</foo:b></foo:a>",
+    Target = c14n(Doc, false, ["bar"]).
 
 -endif.
