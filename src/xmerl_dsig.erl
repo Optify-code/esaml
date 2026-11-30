@@ -424,4 +424,23 @@ utf8_test() ->
     [#xmlText{value = TextValue}] = xmerl_xpath:string("x:name/text()", SignedXml, [{namespace, Ns}]),
     ok = verify(SignedXml, [crypto:hash(sha, CertBin)]).
 
+%% The fixture declares xmlns:xsd on the Response and signs only the Assertion with
+%% InclusiveNamespaces PrefixList="xsd", as OpenSAML-based IdPs do. Its digest and signature
+%% were made outside esaml (xmllint C14N and openssl), so esaml's own c14n cannot agree
+%% with itself by accident.
+verify_inherited_inclusive_namespace_test() ->
+    {ok, Xml} = file:read_file("test/signed_responses/inherited_inclusive_namespace.xml"),
+    {ok, Doc} = esaml_util:scan_untrusted_xml(Xml),
+    Ns = [{"samlp", 'urn:oasis:names:tc:SAML:2.0:protocol'},
+          {"saml", 'urn:oasis:names:tc:SAML:2.0:assertion'}],
+    [Assertion] = xmerl_xpath:string("/samlp:Response/saml:Assertion", Doc, [{namespace, Ns}]),
+    {ok, CertPem} = file:read_file("test/selfsigned.pem"),
+    [{'Certificate', CertBin, not_encrypted}] = public_key:pem_decode(CertPem),
+    ?assertEqual(ok, verify(Assertion, [{sha256, crypto:hash(sha256, CertBin)}])),
+
+    Tampered = binary:replace(Xml, <<"jane.sample@example.com">>, <<"mallory@example.com">>),
+    {ok, TamperedDoc} = esaml_util:scan_untrusted_xml(Tampered),
+    [TamperedAssertion] = xmerl_xpath:string("/samlp:Response/saml:Assertion", TamperedDoc, [{namespace, Ns}]),
+    ?assertEqual({error, bad_digest}, verify(TamperedAssertion, any)).
+
 -endif.

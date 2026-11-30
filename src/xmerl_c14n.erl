@@ -201,7 +201,13 @@ c14n(Elem = #xmlElement{}, KnownNSIn, ActiveNSIn, Comments, InclNs, Acc) ->
     end, KnownNSIn, Namespace#xmlNamespace.nodes),
 
     % now figure out the minimum set of namespaces we need at this level
-    NeededNs = needed_ns(Elem, InclNs),
+    OwnNeededNs = needed_ns(Elem, InclNs),
+    % Exclusive C14N renders InclusiveNamespaces prefixes by the inclusive C14N rules, so a
+    % prefix in scope from an ancestor outside the signed subtree is still output here.
+    InheritedInclNs = [Prefix || Prefix <- InclNs,
+                                 proplists:is_defined(Prefix, KnownNS),
+                                 not lists:member(Prefix, OwnNeededNs)],
+    NeededNs = OwnNeededNs ++ InheritedInclNs,
     % and all of the attributes that aren't xmlns
     Attrs = clean_sort_attrs(Elem#xmlElement.attributes),
 
@@ -385,5 +391,20 @@ c14n_dont_dupe_ns_test() ->
   {Doc, []} = xmerl_scan:string("<foo:a xmlns:foo=\"urn:foo:\"><foo:b xmlns:bar=\"urn:bar:\" bar:nothing=\"something\">foo</foo:b></foo:a>", [{namespace_conformant, true}]),
   Target1 = "<foo:a xmlns:foo=\"urn:foo:\"><foo:b xmlns:bar=\"urn:bar:\" bar:nothing=\"something\">foo</foo:b></foo:a>",
   Target1 = c14n(Doc, false, ["foo", "bar"]).
+
+c14n_inherited_inclns_test() ->
+    {Doc, []} = xmerl_scan:string("<r:resp xmlns:r=\"urn:r:\" xmlns:xsd=\"urn:xsd:\"><a:assertion xmlns:a=\"urn:a:\"><a:value xmlns:xsi=\"urn:xsi:\" xsi:type=\"xsd:string\">v</a:value></a:assertion></r:resp>", [{namespace_conformant, true}]),
+    #xmlElement{content = [Assertion]} = Doc,
+
+    WithoutInclNs = "<a:assertion xmlns:a=\"urn:a:\"><a:value xmlns:xsi=\"urn:xsi:\" xsi:type=\"xsd:string\">v</a:value></a:assertion>",
+    WithoutInclNs = c14n(Assertion, false),
+
+    WithInclNs = "<a:assertion xmlns:a=\"urn:a:\" xmlns:xsd=\"urn:xsd:\"><a:value xmlns:xsi=\"urn:xsi:\" xsi:type=\"xsd:string\">v</a:value></a:assertion>",
+    WithInclNs = c14n(Assertion, false, ["xsd"]).
+
+c14n_inclns_not_in_scope_test() ->
+    {Doc, []} = xmerl_scan:string("<foo:a xmlns:foo=\"urn:foo:\"><foo:b>foo</foo:b></foo:a>", [{namespace_conformant, true}]),
+    Target = "<foo:a xmlns:foo=\"urn:foo:\"><foo:b>foo</foo:b></foo:a>",
+    Target = c14n(Doc, false, ["bar"]).
 
 -endif.
