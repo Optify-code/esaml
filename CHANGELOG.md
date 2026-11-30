@@ -2,6 +2,10 @@
 
 All changes are in the `main` branch (`master` remains unchanged).
 
+### v4.6.0-optify.3
+Fixes `bad_digest` on assertions from IdPs that declare an `InclusiveNamespaces` prefix above the signed element, such as OpenSAML-based IdPs that put `xmlns:xsd` on the Response and use `xsi:type="xsd:string"` in attribute values.
++   `xmerl_c14n` now outputs an `InclusiveNamespaces` prefix that is in scope from an ancestor outside the signed subtree, as Exclusive XML Canonicalization requires. Before, it output the prefix only when the element itself declared it.
+
 ### v4.6.0-optify.2
 Closes the atom exhaustion advisories. xmerl and esaml no longer make new atoms from an untrusted payload.
 +   `esaml_util:scan_untrusted_xml/1` reads the payload with the SAX parser before xmerl parses it. Every element name, attribute name, prefix, local name and namespace URI must already be an atom. The fork makes the SAML, XML-DSig and XML-Enc names into atoms once. Any other name returns `{error, unknown_xml_name}`.
