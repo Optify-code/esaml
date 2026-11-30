@@ -146,7 +146,7 @@ xml_safe_string(Term, Quotes) ->
 %% @private
 -type xml_thing() :: #xmlDocument{} | #xmlElement{} | #xmlAttribute{} | #xmlPI{} | #xmlText{} | #xmlComment{}.
 -type incl_ns() :: #{string() => true}.
--spec c14n(XmlThing :: xml_thing(), KnownNs :: [{string(), string()}], ActiveNS :: [string()], Comments :: boolean(), InclNs :: incl_ns(), Acc :: [string() | number()]) -> [string() | number()].
+-spec c14n(XmlThing :: xml_thing(), KnownNs :: [{string(), string()}], ActiveNS :: [{string(), string()} | {default, term()}], Comments :: boolean(), InclNs :: incl_ns(), Acc :: [string() | number()]) -> [string() | number()].
 
 c14n(#xmlText{value = Text}, _KnownNS, _ActiveNS, _Comments, _InclNs, Acc) ->
     [xml_safe_string(Text) | Acc];
@@ -175,7 +175,7 @@ c14n(#xmlDocument{content = Kids}, KnownNS, ActiveNS, Comments, InclNs, Acc) ->
 c14n(#xmlAttribute{nsinfo = NsInfo, name = Name, value = Value}, _KnownNs, ActiveNS, _Comments, _InclNs, Acc) ->
     case NsInfo of
         {Ns, NName} ->
-            case lists:member(Ns, ActiveNS) of
+            case lists:keymember(Ns, 1, ActiveNS) of
                 true -> ["\"",xml_safe_string(Value, true),"=\"",NName,":",Ns," " | Acc];
                 _ -> error("attribute namespace is not active")
             end;
@@ -193,12 +193,11 @@ c14n(Elem = #xmlElement{}, KnownNSIn, ActiveNSIn, Comments, InclNs, Acc) ->
         [{default, P} | Rest] -> {Rest, P};
         Other -> {Other, ''}
     end,
-    % add any new namespaces this element has that we haven't seen before
+    % The element's namespace nodes are its in-scope bindings with any redeclaration applied,
+    % so they override the parent's. Keeping the parent's binding would let a prefix be
+    % rebound inside a signed element without changing its canonical form.
     KnownNS = lists:foldl(fun({Ns, Uri}, Nss) ->
-        case proplists:is_defined(Ns, Nss) of
-            true -> Nss;
-            _ -> [{Ns, atom_to_list(Uri)} | Nss]
-        end
+        lists:keystore(Ns, 1, Nss, {Ns, atom_to_list(Uri)})
     end, KnownNSIn, Namespace#xmlNamespace.nodes),
 
     % now figure out the minimum set of namespaces we need at this level
@@ -214,10 +213,13 @@ c14n(Elem = #xmlElement{}, KnownNSIn, ActiveNSIn, Comments, InclNs, Acc) ->
     % and all of the attributes that aren't xmlns
     Attrs = clean_sort_attrs(Elem#xmlElement.attributes),
 
-    % we need to append any xmlns: that our parent didn't have (ie, aren't in ActiveNS) but
-    % that we need
-    NewNS = NeededNs -- ActiveNS,
-    NewActiveNS = ActiveNS ++ NewNS,
+    % ActiveNS holds the {Prefix, Uri} pairs an output ancestor rendered. Output a needed
+    % prefix unless an ancestor rendered it with the same URI.
+    NewNS = [Ns || Ns <- NeededNs,
+                   lists:keyfind(Ns, 1, ActiveNS) =/= {Ns, proplists:get_value(Ns, KnownNS, "")}],
+    NewActiveNS = lists:foldl(fun(Ns, Active) ->
+        lists:keystore(Ns, 1, Active, {Ns, proplists:get_value(Ns, KnownNS, "")})
+    end, ActiveNS, NewNS),
 
     % the opening tag
     Acc1 = case Elem#xmlElement.nsinfo of
@@ -411,6 +413,17 @@ c14n_inherited_inclns_test() ->
     WithInclNs = "<a:assertion xmlns:a=\"urn:a:\" xmlns:xsd=\"urn:xsd:\"><a:value xmlns:xsi=\"urn:xsi:\" xsi:type=\"xsd:string\">v</a:value></a:assertion>",
     WithInclNs = c14n(Assertion, false, ["xsd"]),
     WithInclNs = c14n(Assertion, false, ["xsd", "xsd"]).
+
+c14n_rebound_prefix_test() ->
+    {Doc, []} = xmerl_scan:string("<a:x xmlns:a=\"urn:1\"><a:y xmlns:a=\"urn:2\"><a:z/></a:y><a:w xmlns:a=\"urn:1\"/></a:x>", [{namespace_conformant, true}]),
+    Target = "<a:x xmlns:a=\"urn:1\"><a:y xmlns:a=\"urn:2\"><a:z></a:z></a:y><a:w></a:w></a:x>",
+    Target = c14n(Doc, false).
+
+c14n_rebound_inclns_prefix_test() ->
+    {Doc, []} = xmerl_scan:string("<r:resp xmlns:r=\"urn:r:\" xmlns:xsd=\"urn:xsd:\"><a:assertion xmlns:a=\"urn:a:\"><a:value xmlns:xsd=\"urn:other:\">v</a:value></a:assertion></r:resp>", [{namespace_conformant, true}]),
+    #xmlElement{content = [Assertion]} = Doc,
+    Target = "<a:assertion xmlns:a=\"urn:a:\" xmlns:xsd=\"urn:xsd:\"><a:value xmlns:xsd=\"urn:other:\">v</a:value></a:assertion>",
+    Target = c14n(Assertion, false, ["xsd"]).
 
 c14n_inclns_not_in_scope_test() ->
     {Doc, []} = xmerl_scan:string("<foo:a xmlns:foo=\"urn:foo:\"><foo:b>foo</foo:b></foo:a>", [{namespace_conformant, true}]),

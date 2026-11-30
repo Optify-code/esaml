@@ -3,8 +3,10 @@
 All changes are in the `main` branch (`master` remains unchanged).
 
 ### v4.6.0-optify.3
-Fixes `bad_digest` on assertions from IdPs that declare an `InclusiveNamespaces` prefix above the signed element, such as OpenSAML-based IdPs that put `xmlns:xsd` on the Response and use `xsi:type="xsd:string"` in attribute values.
+Closes a signature bypass through namespace rebinding. Fixes `bad_digest` on assertions from IdPs that declare an `InclusiveNamespaces` prefix above the signed element, such as OpenSAML-based IdPs that put `xmlns:xsd` on the Response and use `xsi:type="xsd:string"` in attribute values.
++   `xmerl_c14n` now outputs a prefix that is rebound to a different URI inside the signed element. Before, it kept the first URI it saw for a prefix and suppressed declarations by prefix alone. A prefix could be rebound without changing the digest, for example to hide `saml:Conditions` (and its audience and NotOnOrAfter checks) from esaml's namespace-aware lookups. Hex esaml 4.6.0 has this too.
 +   `xmerl_c14n` now outputs an `InclusiveNamespaces` prefix that is in scope from an ancestor outside the signed subtree, as Exclusive XML Canonicalization requires. Before, it output the prefix only when the element itself declared it.
++   The `InclusiveNamespaces` prefix list is checked as a set built once per canonicalization, so a long list in an untrusted payload no longer costs work for every element, and a repeated prefix is output once.
 
 ### v4.6.0-optify.2
 Closes the atom exhaustion advisories. xmerl and esaml no longer make new atoms from an untrusted payload.

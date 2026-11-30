@@ -438,9 +438,35 @@ verify_inherited_inclusive_namespace_test() ->
     [{'Certificate', CertBin, not_encrypted}] = public_key:pem_decode(CertPem),
     ?assertEqual(ok, verify(Assertion, [{sha256, crypto:hash(sha256, CertBin)}])),
 
-    Tampered = binary:replace(Xml, <<"jane.sample@example.com">>, <<"mallory@example.com">>),
-    {ok, TamperedDoc} = esaml_util:scan_untrusted_xml(Tampered),
-    [TamperedAssertion] = xmerl_xpath:string("/samlp:Response/saml:Assertion", TamperedDoc, [{namespace, Ns}]),
-    ?assertEqual({error, bad_digest}, verify(TamperedAssertion, any)).
+    Tamperings = [
+        {<<"jane.sample@example.com">>, <<"mallory@example.com">>},
+        % Rebinding a prefix inside the signed element changes what xsi:type means, or hides
+        % saml2:Conditions from namespace-aware lookups, so it must change the digest.
+        {<<"<saml2:AttributeValue ">>,
+         <<"<saml2:AttributeValue xmlns:xsd=\"http://www.w3.org/2001/XMLSchema-instance\" ">>},
+        {<<"<saml2:Conditions ">>,
+         <<"<saml2:Conditions xmlns:saml2=\"urn:oasis:names:tc:SAML:2.0:protocol\" ">>}],
+    lists:foreach(fun({From, To}) ->
+        Tampered = binary:replace(Xml, From, To),
+        {ok, TamperedDoc} = esaml_util:scan_untrusted_xml(Tampered),
+        [TamperedAssertion] = xmerl_xpath:string("/samlp:Response/saml:Assertion", TamperedDoc, [{namespace, Ns}]),
+        ?assertEqual({To, {error, bad_digest}}, {To, verify(TamperedAssertion, any)})
+    end, Tamperings).
+
+%% esaml's own sign/3 and verify/2 must also disagree once a signed prefix is rebound.
+sign_then_rebind_prefix_test() ->
+    {Doc, _} = xmerl_scan:string("<saml2:Assertion xmlns:saml2=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a\"><saml2:Conditions NotOnOrAfter=\"2026-01-01T00:05:00Z\"/></saml2:Assertion>", [{namespace_conformant, true}]),
+    {ok, KeyPem} = file:read_file("test/selfsigned_key.pem"),
+    [KeyEntry] = public_key:pem_decode(KeyPem),
+    Key = public_key:pem_entry_decode(KeyEntry),
+    {ok, CertPem} = file:read_file("test/selfsigned.pem"),
+    [{'Certificate', CertBin, not_encrypted}] = public_key:pem_decode(CertPem),
+    Signed = lists:flatten(xmerl:export_simple([sign(Doc, Key, CertBin, "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256")], xmerl_xml)),
+    {SignedDoc, _} = xmerl_scan:string(Signed, [{namespace_conformant, true}]),
+    ?assertEqual(ok, verify(SignedDoc, any)),
+    Rebound = lists:flatten(string:replace(Signed, "<saml2:Conditions ",
+                                           "<saml2:Conditions xmlns:saml2=\"urn:oasis:names:tc:SAML:2.0:protocol\" ")),
+    {ReboundDoc, _} = xmerl_scan:string(Rebound, [{namespace_conformant, true}]),
+    ?assertEqual({error, bad_digest}, verify(ReboundDoc, any)).
 
 -endif.
